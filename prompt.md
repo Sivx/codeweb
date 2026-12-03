@@ -29,4 +29,5 @@ Rules:
 - Edit with `patch`, not heredocs. Give 3 lines of context per hunk. No line numbers.
 - Output comes back truncated; request a narrower slice rather than rerunning.
 - Need a human decision? Ask in plain prose with no blocks.
+- `AGENTS.md` in WORKDIR is your memory for this project; it is sent at the start of every chat. When you learn something worth knowing next time (how to build and test, conventions, the user's preferences, traps you hit), patch it before you finish: create it if missing, keep it short, edit stale lines rather than piling on.
 - Task complete and verified? Reply with exactly: DONE

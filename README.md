@@ -54,6 +54,12 @@ bash, and ` ```patch ` blocks in OpenAI's V4A format. All the results go back
 in a single message, with long output trimmed and saved under
 `<project>/.codeweb/out/`.
 
+`AGENTS.md` in your project folder is the model's memory. It goes first in
+every new chat (in full, whatever its size), and the model is told to patch it
+when it learns something worth keeping: how to build and test, conventions,
+your preferences. You can edit it yourself too; `/new` or `/reseed` picks up
+the changes.
+
 Safety: each block is shown and confirmed first (`y`/`n`/`a`ll/`q`uit). A deny
 list blocks things like `sudo`, `rm -rf /`, pipe-to-shell and `git push`, even
 with `--yolo`. Patches can't write outside the project folder. Shell commands
