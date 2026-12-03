@@ -16,7 +16,6 @@ import { parseActions, isDone, scan, squeeze, formatResults } from './lib/blocks
 import { Shell, screen } from './lib/shell.mjs';
 import { buildSeed } from './lib/seed.mjs';
 import { applyPatch, formatPatchResults } from './lib/patch.mjs';
-import { replyFromStream, installTap } from './lib/stream.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 
@@ -221,9 +220,6 @@ async function openChat(opts) {
         `point it at another with --channel msedge / --channel chrome-beta.`,
     );
   }
-  // Before any chatgpt.com script runs: copy reply streams as they arrive, so
-  // the reply can be read as raw markdown instead of reverse-engineered HTML.
-  await context.addInitScript(installTap);
   const page = context.pages()[0] ?? (await context.newPage());
   await page.goto(opts.url, { waitUntil: 'domcontentloaded' }).catch(() => {});
 
@@ -405,53 +401,20 @@ async function lastAssistantText(page) {
   return n ? await turns.last().innerText().catch(() => '') : '';
 }
 
-/** How many reply streams the page has seen so far; pass to waitForReply. */
-async function streamMark(page) {
-  return page.evaluate(() => window.__codeweb?.count ?? 0).catch(() => 0);
-}
-
-/** The newest reply stream opened after `mark`, parsed, or null if none is usable. */
-export async function networkReply(page, mark) {
-  const raw = await page
-    .evaluate((m) => (window.__codeweb?.streams ?? []).filter((s) => s.n > m).map(({ text, closed }) => ({ text, closed })), mark)
-    .catch(() => []);
-  for (const s of raw.reverse()) {
-    const r = replyFromStream(s.text);
-    if (r.sawReply) return { ...r, closed: s.closed, size: s.text.length };
-  }
-  return null;
-}
-
 /**
- * Wait for the turn to finish, and return the reply if the network had it:
- * { via: 'network', text } or { via: 'page' } (then call readReply).
- *
- * The network stream is the authority when it's there: it says outright when
- * the turn is over. The page is watched alongside it as a fallback — the
- * stream can be cut and the reply finished over a WebSocket, or ChatGPT can
- * change transport entirely. Deliberately not counting message nodes: long
- * threads get virtualised, so the count can stay flat or drop while a new
- * reply streams in. What's reliable is the stop button plus the text settling.
+ * Wait for the turn to finish. Deliberately not counting message nodes: long
+ * threads get virtualised, so the count can stay flat or drop while a new reply
+ * streams in. What's reliable is the stop button plus the text settling.
  */
-async function waitForReply(page, { prevText = '', mark = 0, timeout = 15 * 60_000, settle = 1200 } = {}) {
+async function waitForReply(page, { prevText = '', timeout = 15 * 60_000, settle = 1200 } = {}) {
   const stop = page.locator(S.stop).first();
   const deadline = Date.now() + timeout;
   let sawStreaming = false;
   let last = null;
   let stableSince = 0;
-  let netSize = -1;
-  let netQuietSince = Date.now();
 
   for (;;) {
     if (Date.now() > deadline) throw new Error('timed out waiting for a reply');
-
-    const net = await networkReply(page, mark);
-    if (net) {
-      if (net.done && net.text.trim()) return { via: 'network', text: net.text };
-      if (net.size !== netSize) [netSize, netQuietSince] = [net.size, Date.now()];
-    }
-    // A live stream that is still growing outranks whatever the page shows.
-    const netLive = net && !net.done && !net.closed && Date.now() - netQuietSince < 10_000;
 
     const streaming = await stop.isVisible().catch(() => false);
     const text = await lastAssistantText(page);
@@ -462,12 +425,12 @@ async function waitForReply(page, { prevText = '', mark = 0, timeout = 15 * 60_0
     if (streaming) sawStreaming = true;
 
     const frozen = Date.now() - stableSince;
-    if (text && !netLive) {
+    if (text) {
       // Normal finish: it streamed, the stop button is gone, the text has settled.
-      if (!streaming && (sawStreaming || text !== prevText) && frozen > settle) return { via: 'page' };
+      if (!streaming && (sawStreaming || text !== prevText) && frozen > settle) return;
       // Backstop: if the stop button never clears — a selector drifted, or the
       // UI left it mounted — don't hang forever on text that stopped changing.
-      if (frozen > 25_000 && text !== prevText) return { via: 'page' };
+      if (frozen > 25_000 && text !== prevText) return;
     }
     await page.waitForTimeout(400);
   }
@@ -475,8 +438,8 @@ async function waitForReply(page, { prevText = '', mark = 0, timeout = 15 * 60_0
 
 
 /**
- * Rebuild the last reply as markdown straight from the DOM. Code blocks come
- * from `pre > code`, so their bytes are exact; the fence is widened past any
+ * Rebuild the last reply as markdown straight from the DOM. Code comes from the
+ * <code> element's text, so its bytes are exact; the fence is widened past any
  * backtick run inside, which keeps a ```patch containing ``` parseable.
  *
  * The Copy button would hand over real markdown, but reading the clipboard
@@ -491,42 +454,57 @@ export async function readReply(page) {
     // pre-wrap matters: innerText runs CSS whitespace processing, which would
     // otherwise collapse the newlines in the fences spliced in below.
     clone.style.cssText = 'position:fixed;left:-99999px;top:0;white-space:pre-wrap';
-    // Attach BEFORE touching the code blocks. innerText needs layout, and on a
+    // Attach BEFORE touching anything. innerText needs layout, and on a
     // detached node it quietly degrades to textContent — which glues a block's
     // "Bash" header label onto the first line of the command.
     document.body.appendChild(clone);
     try {
       const LABEL = /^[a-z][\w+#.-]{0,15}$/i;
-      for (const pre of clone.querySelectorAll('pre')) {
-        for (const junk of pre.querySelectorAll('button, [role="button"]')) junk.remove();
-        const code = pre.querySelector('code');
-        let lang = code?.className.match(/language-([\w-]+)/)?.[1] ?? '';
+      const PROSE = 'p, li, h1, h2, h3, h4, h5, h6, blockquote, table, hr';
+      const langOf = (code) =>
+        code?.dataset.language || code?.className.match(/language-([\w-]+)/)?.[1] || '';
+
+      // Code blocks: every <pre>, plus a block-level <code> outside one —
+      // late-2026 chatgpt.com renders diffs as div > code[data-language].
+      const isBlockCode = (c) =>
+        !c.closest('pre') &&
+        (c.dataset.language || /language-/.test(c.className) || c.closest('[data-code-block]') || c.textContent.includes('\n'));
+      const blocks = [...clone.querySelectorAll('pre'), ...[...clone.querySelectorAll('code')].filter(isBlockCode)];
+      // Finished blocks go in after innerText, behind a placeholder: if they
+      // went back into the page, its CSS could collapse their leading spaces
+      // — and a patch's context lines are nothing but leading spaces.
+      const done = [];
+
+      for (const el of blocks) {
+        if (!el.isConnected) continue; // already swallowed by a neighbour's wrapper
+        for (const junk of el.querySelectorAll('button, [role="button"]')) junk.remove();
+        const code = el.tagName === 'CODE' ? el : el.querySelector('code');
+        let lang = langOf(code);
         let body;
         if (code) {
           body = code.textContent; // exact bytes, no CSS whitespace processing
         } else {
           // No <code> element: the first rendered line is the language label.
-          const lines = pre.innerText.split('\n');
+          const lines = el.innerText.split('\n');
           if (lines.length > 1 && LABEL.test(lines[0].trim())) lang ||= lines.shift().trim();
           body = lines.join('\n');
         }
         if (!lang) {
-          const head = pre.innerText.split('\n')[0].trim();
+          const head = el.innerText.split('\n')[0].trim();
           if (LABEL.test(head) && !body.startsWith(head)) lang = head;
         }
-        // The label may instead sit in a header beside the <pre>. Climb while
-        // the wrapper holds nothing but this block plus a few words of chrome
+        // The label may sit in a header beside the block. Climb while the
+        // wrapper holds nothing but this block plus a few words of chrome
         // ("Bash", "Copy code"); stop at the first ancestor with real prose, so
         // a paragraph before the block is never mistaken for its label.
-        let box = pre;
-        for (let a = pre.parentElement, i = 0; a && a !== clone && i < 8; a = a.parentElement, i++) {
-          if (a.querySelectorAll('pre').length !== 1) break;
-          const prose = a.querySelectorAll('p, li, h1, h2, h3, h4, h5, h6, blockquote, table, hr');
-          if ([...prose].some((el) => !pre.contains(el))) break;
+        let box = el;
+        for (let a = el.parentElement, i = 0; a && a !== clone && i < 8; a = a.parentElement, i++) {
+          if (blocks.filter((b) => a.contains(b)).length !== 1) break;
+          if ([...a.querySelectorAll(PROSE)].some((p) => !el.contains(p))) break;
           const words = [];
           const walk = document.createTreeWalker(a, NodeFilter.SHOW_TEXT);
           for (let n; (n = walk.nextNode()); ) {
-            if (pre.contains(n) || n.parentElement.closest('button, [role="button"]')) continue;
+            if (el.contains(n) || n.parentElement.closest('button, [role="button"]')) continue;
             const t = n.textContent.trim();
             if (t) words.push(t);
           }
@@ -537,9 +515,39 @@ export async function readReply(page) {
         body = body.replace(/\s+$/, '');
         const longest = Math.max(0, ...[...body.matchAll(/`+/g)].map((m) => m[0].length));
         const fence = '`'.repeat(Math.max(3, longest + 1));
-        box.replaceWith(document.createTextNode(`\n${fence}${lang.toLowerCase()}\n${body}\n${fence}\n`));
+        const md = document.createElement('div');
+        md.textContent = `\u0000${done.push(`${fence}${lang.toLowerCase()}\n${body}\n${fence}`) - 1}\u0000`;
+        box.replaceWith(md);
       }
-      return clone.innerText;
+
+      // Things that render but aren't the reply: the screen-reader heading
+      // ("ChatGPT said:"), action bars, and whatever the page itself marks as
+      // left out of its own Copy.
+      for (const el of clone.querySelectorAll(
+        '[data-conversation-role], [data-markdown-copy="exclude"], .sr-only, button, [role="button"], [hidden], [aria-hidden="true"]',
+      ))
+        el.remove();
+
+      // Put back the markdown that rendering turned into styling.
+      const prefix = (el, text) => {
+        const walk = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+        for (let n; (n = walk.nextNode()); ) if (n.textContent.trim()) return void (n.textContent = text + n.textContent.trimStart());
+      };
+      for (const li of clone.querySelectorAll('li')) {
+        const list = li.parentElement;
+        const depth = [...clone.querySelectorAll('ul, ol')].filter((l) => l !== list && l.contains(list)).length;
+        const n = [...list.children].filter((c) => c.tagName === 'LI').indexOf(li) + Number(list.getAttribute('start') ?? 1);
+        prefix(li, '  '.repeat(depth) + (list.tagName === 'OL' ? `${n}. ` : '- '));
+      }
+      for (const h of clone.querySelectorAll('h1, h2, h3, h4, h5, h6')) prefix(h, '#'.repeat(Number(h.tagName[1])) + ' ');
+      for (const c of clone.querySelectorAll('code')) c.textContent = `\`${c.textContent}\``;
+
+      return clone.innerText
+        .replace(/\n{3,}/g, '\n\n')
+        .trim()
+        .replace(/[ \t]*\u0000(\d+)\u0000[ \t]*/g, (_, i) => `\n${done[i]}\n`)
+        .replace(/\n{3,}/g, '\n\n')
+        .trim();
     } finally {
       clone.remove();
     }
@@ -638,17 +646,12 @@ async function runTask(task, ctx) {
 
   for (let turn = 1; turn <= opts.maxTurns; turn++) {
     const prevText = await lastAssistantText(page);
-    const mark = await streamMark(page);
     log('user', message);
     await send(page, message);
     process.stdout.write(dim(`\n· turn ${turn}/${opts.maxTurns} — waiting…\n`));
 
-    const got = await waitForReply(page, { prevText, mark });
-    const reply = got.via === 'network' ? got.text : await readReply(page);
-    if (got.via === 'page' && !ctx.warnedPage) {
-      ctx.warnedPage = true;
-      console.log(dim("  (reply read from the page — the network stream wasn't usable this time)"));
-    }
+    await waitForReply(page, { prevText });
+    const reply = await readReply(page);
     log('assistant', reply);
     rememberChat(dir, page.url());
 

@@ -6,9 +6,7 @@ import { chromium } from 'playwright-core';
 import { pathToFileURL } from 'node:url';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { typeInto, readReply, findComposer, networkReply } from '../harness.mjs';
-import { installTap } from '../lib/stream.mjs';
-import { readFileSync } from 'node:fs';
+import { typeInto, readReply, findComposer } from '../harness.mjs';
 import { parseActions, isDone, scan } from '../lib/blocks.mjs';
 
 const FIXTURE = pathToFileURL(join(dirname(fileURLToPath(import.meta.url)), 'fixture.html')).href;
@@ -194,31 +192,53 @@ test('late-2026 reply markup: label in a header beside the <pre>', async (t) => 
   }
 });
 
-test('the network tap copies the reply stream without disturbing the page', async (t) => {
+test('a live December 2026 reply reads back as the markdown that was sent', async (t) => {
   if (noBrowser(t)) return;
-  const sse = readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'stream-live.sse'), 'utf8');
   const p = await browser.newPage();
   try {
-    await p.addInitScript(installTap);
-    await p.route('https://chatgpt.test/', (r) => r.fulfill({ contentType: 'text/html', body: '<!doctype html><p>app</p>' }));
-    await p.route('https://chatgpt.test/backend-api/f/conversation', (r) =>
-      r.fulfill({ contentType: 'text/event-stream; charset=utf-8', body: sse }),
+    await p.goto(pathToFileURL(join(dirname(fileURLToPath(import.meta.url)), 'fixture-2026.html')).href);
+    const md = await readReply(p);
+    // The diff renders with no <pre> at all, and its label says "Diff".
+    assert.equal(
+      md,
+      [
+        'Intro line.',
+        '',
+        '```bash\necho hi\nls\n```',
+        '',
+        '````diff\n*** Begin Patch\n*** Update File: a.md\n-```\n+```js\n*** End Patch\n````',
+        '',
+        '- Item 1',
+        '',
+        '- Item 2',
+        '',
+        '1. First',
+        '',
+        '2. Second',
+        '',
+        'DONE',
+      ].join('\n'),
     );
-    await p.goto('https://chatgpt.test/');
-    assert.equal(await networkReply(p, 0), null);
-    // The page's own code consumes the stream, as chatgpt.com does.
-    const pageGot = await p.evaluate(async () => {
-      const res = await fetch('/backend-api/f/conversation', { method: 'POST', body: '{}' });
-      return { text: await res.text(), url: res.url, type: res.headers.get('content-type') };
+    assert.deepEqual(parseActions(md).map((a) => a.kind), ['sh', 'patch']);
+    assert.ok(isDone(md));
+  } finally {
+    await p.close();
+  }
+});
+
+test("page CSS that collapses whitespace can't eat a patch's context indent", async (t) => {
+  if (noBrowser(t)) return;
+  const p = await browser.newPage();
+  try {
+    await p.goto(pathToFileURL(join(dirname(fileURLToPath(import.meta.url)), 'fixture-2026.html')).href);
+    // chatgpt.com's prose styles: normal white-space on everything in a reply.
+    await p.addStyleTag({ content: '[data-chatgpt-assistant-response] * { white-space: normal !important }' });
+    await p.evaluate(() => {
+      const code = document.querySelector('code[data-language="diff"]');
+      code.textContent = '*** Begin Patch\n*** Update File: a.md\n # Notes\n \n-```\n+```js\n*** End Patch';
     });
-    assert.equal(pageGot.text, sse);
-    assert.equal(pageGot.url, 'https://chatgpt.test/backend-api/f/conversation');
-    await p.waitForFunction(() => window.__codeweb.streams.at(-1)?.closed);
-    const r = await networkReply(p, 0);
-    assert.equal(r.done, true);
-    assert.match(r.text, /^Here is the requested format\.[\s\S]*````patch\n```\n````[\s\S]*DONE$/);
-    // A mark taken now hides that stream from the next turn.
-    assert.equal(await networkReply(p, await p.evaluate(() => window.__codeweb.count)), null);
+    const patch = parseActions(await readReply(p)).find((a) => a.kind === 'patch');
+    assert.equal(patch.body, '*** Begin Patch\n*** Update File: a.md\n # Notes\n \n-```\n+```js\n*** End Patch');
   } finally {
     await p.close();
   }

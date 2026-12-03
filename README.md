@@ -63,10 +63,9 @@ are only screened, not sandboxed.
 - **Typing:** `findComposer()` tries the selectors in `COMPOSER_HINTS`, then
   falls back to finding the message box by shape. It prints a note when only
   the shape matched; add the new markup to the list.
-- **Reading:** replies come from the page's network stream
-  (`/backend-api/f/conversation`), decoded by `lib/stream.mjs`. If that fails,
-  codeweb reads the page instead and says so. If you see that note every turn,
-  capture a new stream like `test/stream-live.sse` and fix the decoder.
+- **Reading:** `readReply()` rebuilds the reply's markdown from the page, taking
+  code from the `<code>` element so it's exact. `test/fixture-2026.html` is a
+  real reply to compare against when the markup changes.
 - **Everything else:** the send, stop, reply and login selectors are at the top
   of `harness.mjs`.
 
