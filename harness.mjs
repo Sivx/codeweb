@@ -403,36 +403,87 @@ async function lastAssistantText(page) {
   return n ? await turns.last().innerText().catch(() => '') : '';
 }
 
+// Runs in the page: what the newest reply looks like right now.
+//   busy     — something says it's still going (stop button, turn in progress)
+//   finished — something says it's over (the reply's own Copy button, which
+//              chatgpt.com only adds at the end; data-final-response; a
+//              completed turn state)
+//   known    — whether this layout has any finished-marker at all
+function replyState(sel) {
+  const vis = (e) => !!e && e.getBoundingClientRect().width > 0;
+  const replies = [...document.querySelectorAll(sel)];
+  const reply = replies.at(-1);
+  const stop = [...document.querySelectorAll('[data-testid="stop-button"], button[aria-label*="Stop" i]')].some(vis);
+  if (!reply) return { text: '', busy: stop, finished: false, known: false, fresh: false };
+
+  // The reply's own turn: the widest ancestor that holds no other reply.
+  let turn = reply;
+  for (let a = reply.parentElement, i = 0; a && a !== document.body && i < 10; a = a.parentElement, i++) {
+    if (replies.some((r) => r !== reply && !reply.contains(r) && !r.contains(reply) && a.contains(r))) break;
+    turn = a;
+  }
+  const state = (reply.closest('[data-talvt-turn-state]') ?? turn.querySelector('[data-talvt-turn-state]'))
+    ?.getAttribute('data-talvt-turn-state');
+  // The reply's own Copy button: after it on the page (the user's message has
+  // one too, before it) and not a code block's "Copy code".
+  const after = (b) => reply.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING;
+  const copy = [...turn.querySelectorAll('button[aria-label], [data-testid*="copy" i]')].some(
+    (b) =>
+      after(b) &&
+      (/^copy( message| response)?$/i.test(b.getAttribute('aria-label') ?? '') || /copy-turn|copy-message/i.test(b.dataset.testid ?? '')),
+  );
+  const final = reply.matches('[data-final-response]') || !!reply.closest('[data-final-response]') || !!turn.querySelector('[data-final-response]');
+  const busy = stop || /progress|streaming|pending/i.test(state ?? '') || !!reply.querySelector('[aria-busy="true"], .result-streaming');
+  return {
+    text: reply.innerText,
+    fresh: !reply.closest('[data-codeweb-seen]'), // not there when we sent
+    busy,
+    finished: copy || final || state === 'complete',
+    known: copy || final || state != null,
+  };
+}
+
 /**
  * Wait for the turn to finish. Deliberately not counting message nodes: long
  * threads get virtualised, so the count can stay flat or drop while a new reply
- * streams in. What's reliable is the stop button plus the text settling.
+ * streams in.
+ *
+ * A reply is done when the page says so (see replyState) and its text has
+ * settled. Silence alone isn't enough: thinking models sit on a placeholder
+ * for a long time, so a layout with no finished-marker gets a long quiet
+ * period instead of a short one.
  */
-async function waitForReply(page, { prevText = '', timeout = 15 * 60_000, settle = 1200 } = {}) {
-  const stop = page.locator(S.stop).first();
+let layoutHasMarkers = false;
+/** For tests: forget what the last layout taught us. */
+export const forgetLayout = () => void (layoutHasMarkers = false);
+
+/** Tag the replies already on the page, so the next one is told apart even if its text is the same. */
+async function markReplies(page) {
+  await page
+    .evaluate((sel) => document.querySelectorAll(sel).forEach((e) => e.setAttribute('data-codeweb-seen', '')), S.assistant)
+    .catch(() => {});
+}
+
+export async function waitForReply(page, { prevText = '', timeout = 15 * 60_000, settle = 1500, blind = 30_000 } = {}) {
   const deadline = Date.now() + timeout;
-  let sawStreaming = false;
   let last = null;
   let stableSince = 0;
 
   for (;;) {
     if (Date.now() > deadline) throw new Error('timed out waiting for a reply');
-
-    const streaming = await stop.isVisible().catch(() => false);
-    const text = await lastAssistantText(page);
-    if (text !== last) {
-      last = text;
-      stableSince = Date.now();
-    }
-    if (streaming) sawStreaming = true;
-
-    const frozen = Date.now() - stableSince;
-    if (text) {
-      // Normal finish: it streamed, the stop button is gone, the text has settled.
-      if (!streaming && (sawStreaming || text !== prevText) && frozen > settle) return;
-      // Backstop: if the stop button never clears — a selector drifted, or the
-      // UI left it mounted — don't hang forever on text that stopped changing.
-      if (frozen > 25_000 && text !== prevText) return;
+    const st = await page.evaluate(replyState, S.assistant).catch(() => null);
+    if (st) {
+      if (st.text !== last) [last, stableSince] = [st.text, Date.now()];
+      const frozen = Date.now() - stableSince;
+      const isNew = st.text.trim() && (st.fresh || st.text !== prevText);
+      if (st.finished) layoutHasMarkers = true;
+      if (isNew && !st.busy) {
+        if (st.finished && frozen > settle) return;
+        if (!st.known && !layoutHasMarkers && frozen > blind) return;
+      }
+      // Backstop for a busy signal that never clears (a selector that drifted
+      // onto something permanent): long silence wins eventually.
+      if (isNew && frozen > 4 * blind) return;
     }
     await page.waitForTimeout(400);
   }
@@ -648,6 +699,7 @@ async function runTask(task, ctx) {
 
   for (let turn = 1; turn <= opts.maxTurns; turn++) {
     const prevText = await lastAssistantText(page);
+    await markReplies(page);
     log('user', message);
     await send(page, message);
     process.stdout.write(dim(`\n· turn ${turn}/${opts.maxTurns} — waiting…\n`));

@@ -6,7 +6,7 @@ import { chromium } from 'playwright-core';
 import { pathToFileURL } from 'node:url';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { typeInto, readReply, findComposer } from '../harness.mjs';
+import { typeInto, readReply, findComposer, waitForReply, forgetLayout } from '../harness.mjs';
 import { parseActions, isDone, scan } from '../lib/blocks.mjs';
 
 const FIXTURE = pathToFileURL(join(dirname(fileURLToPath(import.meta.url)), 'fixture.html')).href;
@@ -258,6 +258,49 @@ test('a layout that marks replies only with data-response-body still reads', asy
     assert.deepEqual(parseActions(md).map((a) => a.kind), ['sh', 'patch']);
     assert.match(md, /^Intro line\./);
     assert.ok(isDone(md));
+  } finally {
+    await p.close();
+  }
+});
+
+// A reply that thinks before it writes: placeholder text, no stop button the
+// harness recognises, then the real text, then the Copy button at the very end.
+const TIMELINE = (withCopy) => `<!doctype html><body><main id="m"></main><script>
+  const m = document.getElementById('m');
+  const at = (ms, f) => setTimeout(f, ms);
+  let body;
+  at(100, () => { m.innerHTML = '<div><div data-response-body="1">Thinking…</div></div>'; body = m.querySelector('[data-response-body]'); });
+  at(1800, () => { body.textContent = 'Here is'; });
+  at(2200, () => { body.textContent = 'Here is the answer.'; });
+  ${withCopy ? "at(3000, () => body.parentElement.insertAdjacentHTML('beforeend', '<button aria-label=\"Copy\"></button>'));" : ''}
+</script></body>`;
+
+test('waiting outlasts a thinking pause and stops at the Copy button', async (t) => {
+  if (noBrowser(t)) return;
+  const p = await browser.newPage();
+  try {
+    await p.setContent(TIMELINE(true));
+    const t0 = Date.now();
+    await waitForReply(p, { settle: 300, blind: 20_000, timeout: 15_000 });
+    const took = Date.now() - t0;
+    assert.ok(took >= 3000 && took < 6000, `returned after ${took}ms`);
+    assert.equal(await readReply(p), 'Here is the answer.');
+  } finally {
+    await p.close();
+  }
+});
+
+test('with no finished-marker at all it waits for a long silence, not a short one', async (t) => {
+  if (noBrowser(t)) return;
+  const p = await browser.newPage();
+  try {
+    forgetLayout(); // the test above taught it this layout has a Copy button
+    await p.setContent(TIMELINE(false));
+    const t0 = Date.now();
+    await waitForReply(p, { settle: 300, blind: 2_000, timeout: 30_000 });
+    const took = Date.now() - t0;
+    // Text last changed at 2.2s, so 2s of quiet lands at about 4.2s.
+    assert.ok(took >= 4000 && took < 6000, `returned after ${took}ms`);
   } finally {
     await p.close();
   }
