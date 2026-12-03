@@ -183,8 +183,12 @@ const STATE = join(homedir(), '.codeweb', 'state.json');
 const readState = () => {
   try { return JSON.parse(readFileSync(STATE, 'utf8')); } catch { return {}; }
 };
+// A chat that can be opened again by URL. Temporary chats get a /c/ address
+// too, but it's local to the tab (/c/local-chatgpt:…) and dies with it.
+const reopenable = (url) => /\/c\/[\w-]+/.test(url) && !/local-chatgpt|temporary-chat=true/.test(url);
+
 const rememberChat = (dir, url) => {
-  if (!/\/c\/[\w-]+/.test(url)) return;
+  if (!reopenable(url)) return;
   const s = readState();
   if (s[dir] === url) return;
   s[dir] = url;
@@ -464,18 +468,20 @@ async function markReplies(page) {
     .catch(() => {});
 }
 
-export async function waitForReply(page, { prevText = '', timeout = 15 * 60_000, settle = 1500, blind = 30_000 } = {}) {
+export async function waitForReply(page, { prevText = '', timeout = 15 * 60_000, settle = 1500, blind = 30_000, reloaded = false, onPoll } = {}) {
   const deadline = Date.now() + timeout;
   let last = null;
   let stableSince = 0;
 
   for (;;) {
     if (Date.now() > deadline) throw new Error('timed out waiting for a reply');
+    onPoll?.();
     const st = await page.evaluate(replyState, S.assistant).catch(() => null);
     if (st) {
       if (st.text !== last) [last, stableSince] = [st.text, Date.now()];
       const frozen = Date.now() - stableSince;
-      const isNew = st.text.trim() && (st.fresh || st.text !== prevText);
+      // After a reload every node looks fresh, so only changed text counts.
+      const isNew = st.text.trim() && ((st.fresh && !reloaded) || st.text !== prevText);
       if (st.finished) layoutHasMarkers = true;
       if (isNew && !st.busy) {
         if (st.finished && frozen > settle) return;
@@ -680,15 +686,123 @@ async function runActions(actions, { shell, dir, opts, state }) {
 
 // ── main ───────────────────────────────────────────────────────────────────
 
+/** Point ctx at a browser, a page, and the chat — relaunching if Chrome was closed. */
+async function attach(ctx, { context, page }) {
+  ctx.context = context;
+  ctx.page = page;
+  ctx.browserGone = false;
+  context.on('close', () => (ctx.browserGone = true));
+}
+
+const pageGone = (ctx) => ctx.browserGone || ctx.page.isClosed();
+
+/**
+ * If the window (or all of Chrome) was closed, bring it back on the same chat.
+ * Returns true if it had to. A chat that never got a /c/ URL — brand new, or
+ * temporary — can't be reopened, so ctx.lostThread says the next message must
+ * carry the system prompt again.
+ */
+async function ensurePage(ctx) {
+  if (!pageGone(ctx)) return false;
+  const url = ctx.chatUrl ?? 'https://chatgpt.com/';
+  console.log(
+    yellow(`\nThe browser window was closed — ${ctx.chatUrl ? 'reopening the chat' : 'the chat had no saved address, so starting a fresh one'}…`),
+  );
+  if (!ctx.chatUrl) ctx.lostThread = true;
+  if (ctx.browserGone) {
+    await attach(ctx, await openChat({ ...ctx.opts, url }));
+  } else {
+    const page = await ctx.context.newPage();
+    await page.goto(url, { waitUntil: 'domcontentloaded' }).catch(() => {});
+    if (!(await findComposer(page, { timeout: 30_000 }))) throw new Error('reopened the browser but found no message box');
+    ctx.page = page;
+  }
+  // Did the chat really come back? A deleted or unreachable chat redirects
+  // home or renders empty; then the thread is gone and must be restarted.
+  if (ctx.chatUrl) {
+    const id = ctx.chatUrl.match(/\/c\/([\w-]+)/)[1];
+    const back = await ctx.page
+      .waitForFunction(
+        ([id, sel]) => location.pathname.includes(id) && document.querySelectorAll(`${sel}, [data-message-author-role="user"], [data-user-message-bubble]`).length > 0,
+        [id, S.assistant],
+        { timeout: 20_000, polling: 500 },
+      )
+      .then(() => true)
+      .catch(() => false);
+    if (!back) {
+      console.log(yellow('  …that chat could not be reopened, so starting a fresh one.'));
+      ctx.chatUrl = null;
+      ctx.lostThread = true;
+    }
+  }
+  return true;
+}
+
+/** Note the chat's address once it has one, so a closed window can come back to it. */
+function trackChat(ctx) {
+  if (pageGone(ctx)) return;
+  const url = ctx.page.url();
+  if (!reopenable(url)) return;
+  ctx.chatUrl = url;
+  rememberChat(ctx.dir, url);
+}
+
+const firstMessage = (ctx, task) =>
+  // Spend tokens here to buy turns: with the small files already inlined, the
+  // model can open with a patch instead of a round trip asking to read them.
+  `${ctx.systemPrompt}\n\nWORKDIR=${ctx.dir}\n\n${ctx.seed.text}\n\nTASK: ${task}`;
+
+/**
+ * Send one message and return the reply, surviving a closed browser window:
+ * if the message was already in the chat, wait for its reply on the reopened
+ * page; if the chat itself was lost, send it again from the top.
+ */
+async function exchange(ctx, message, task) {
+  let sent = false;
+  let reloaded = false;
+  let prevText = '';
+  for (let attempt = 0; ; attempt++) {
+    try {
+      if (await ensurePage(ctx)) {
+        reloaded = true;
+        if (ctx.lostThread) {
+          ctx.lostThread = false;
+          sent = false;
+          message = firstMessage(ctx, task);
+        }
+      }
+      const { page } = ctx;
+      if (!sent) {
+        prevText = await lastAssistantText(page);
+        await markReplies(page);
+        ctx.log('user', message);
+        await send(page, message);
+        sent = true;
+        reloaded = false;
+        trackChat(ctx);
+      }
+      // A new chat gets its /c/ address just after the message lands; keep
+      // noting it, so a window closed mid-reply can come back to this chat.
+      await waitForReply(page, { prevText, reloaded, onPoll: () => trackChat(ctx) });
+      trackChat(ctx);
+      return await readReply(page);
+    } catch (e) {
+      if (!pageGone(ctx) || attempt >= 3) throw e;
+      // A send interrupted before the chat got an address never reached it.
+      if (sent && !ctx.chatUrl) sent = false;
+    } finally {
+      if (!pageGone(ctx)) trackChat(ctx);
+    }
+  }
+}
+
 /** Run one task to DONE (or to a stop the user asked for). */
 async function runTask(task, ctx) {
-  const { page, shell, dir, opts, state, log } = ctx;
+  const { dir, opts, state, log } = ctx;
 
   let message;
   if (ctx.bootstrap) {
-    // Spend tokens here to buy turns: with the small files already inlined, the
-    // model can open with a patch instead of a round trip asking to read them.
-    message = `${ctx.systemPrompt}\n\nWORKDIR=${dir}\n\n${ctx.seed.text}\n\nTASK: ${task}`;
+    message = firstMessage(ctx, task);
     ctx.bootstrap = false;
   } else if (ctx.reseed) {
     message = `Files changed on disk. Current contents:\n\n${ctx.seed.text}\n\nTASK: ${task}`;
@@ -698,16 +812,9 @@ async function runTask(task, ctx) {
   }
 
   for (let turn = 1; turn <= opts.maxTurns; turn++) {
-    const prevText = await lastAssistantText(page);
-    await markReplies(page);
-    log('user', message);
-    await send(page, message);
     process.stdout.write(dim(`\n· turn ${turn}/${opts.maxTurns} — waiting…\n`));
-
-    await waitForReply(page, { prevText });
-    const reply = await readReply(page);
+    const reply = await exchange(ctx, message, task);
     log('assistant', reply);
-    rememberChat(dir, page.url());
 
     const { prose } = scan(reply);
     if (prose) console.log(`\n${green('◆')} ${prose}`);
@@ -806,8 +913,8 @@ async function main() {
     reseed: false,
   };
 
-  const { context, page } = await openChat(opts);
-  ctx.page = page;
+  await attach(ctx, await openChat(opts));
+  if (reopenable(opts.url)) ctx.chatUrl = opts.url;
 
   const kb = (s) => `${(Buffer.byteLength(s) / 1024).toFixed(1)}KB`;
   console.log(`
@@ -852,8 +959,11 @@ ${dim('Type a task. /help for commands.')}`);
           );
           if (cmd === 'reseed') ctx.reseed = true;
         } else if (cmd === 'new') {
-          await page.goto('https://chatgpt.com/', { waitUntil: 'domcontentloaded' });
-          if (!(await findComposer(page, { timeout: 30_000 }))) throw new Error('no message box after /new');
+          await ensurePage(ctx);
+          await ctx.page.goto('https://chatgpt.com/', { waitUntil: 'domcontentloaded' });
+          if (!(await findComposer(ctx.page, { timeout: 30_000 }))) throw new Error('no message box after /new');
+          ctx.chatUrl = null;
+          ctx.lostThread = false;
           ctx.seed = buildSeed(dir, { bytes: opts.seed });
           ctx.bootstrap = true;
           ctx.state.allowAll = false;
@@ -867,7 +977,7 @@ ${dim('Type a task. /help for commands.')}`);
   } finally {
     ctx.shell.close();
     console.log(dim(`\ntranscript: ${logFile}`));
-    await context.close().catch(() => {});
+    await ctx.context?.close().catch(() => {});
     rl.close();
   }
 }

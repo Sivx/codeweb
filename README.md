@@ -21,7 +21,8 @@ npm start ~/my/project /yolo  # or name it, plus any flags
 The first time, Chrome opens: log in to ChatGPT, then press Enter in the
 terminal. The login is kept in `~/.codeweb/profile`. Then type tasks at the `>`
 prompt. Each one runs until the model says `DONE`, and you stay in the same chat
-for follow-ups.
+for follow-ups. If you close the Chrome window, codeweb reopens it on the same
+chat and carries on. Temporary chats can't be reopened, so it starts a new one.
 
 | In a session | |
 | --- | --- |
