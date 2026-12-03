@@ -1,0 +1,44 @@
+<!doctype html>
+<meta charset="utf-8" />
+<title>chatgpt-ish</title>
+<!-- A stand-in for the bits of chatgpt.com the harness actually touches:
+     a ProseMirror-style composer that turns a paste into one <p> per line,
+     and an assistant turn whose code block lives in pre > code. -->
+<div id="prompt-textarea" contenteditable="true"></div>
+
+<div data-message-author-role="assistant">
+  <p>Bumping the port, then checking.</p>
+  <pre>
+    <div>
+      <div>patch</div>
+      <div><button>Copy</button><button>Edit</button></div>
+      <div><code class="language-patch">*** Begin Patch
+*** Update File: README.md
+ fence demo:
+-```
++```js
+*** End Patch</code></div>
+    </div>
+  </pre>
+  <!-- The variant chatgpt.com actually ships: a capitalised language label in a
+       header div, an icon-only copy button, and no <code> element at all. -->
+  <pre><div><div>Bash</div><div><button aria-label="Copy"></button></div><div>npm test
+git status</div></div></pre>
+  <p>DONE</p>
+</div>
+
+<script>
+  const box = document.getElementById('prompt-textarea');
+  box.addEventListener('paste', (e) => {
+    e.preventDefault();
+    const text = e.clipboardData.getData('text/plain');
+    box.replaceChildren(
+      ...text.split('\n').map((line) => {
+        const p = document.createElement('p');
+        if (line) p.textContent = line;
+        else p.appendChild(document.createElement('br'));
+        return p;
+      }),
+    );
+  });
+</script>

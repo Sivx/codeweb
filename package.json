@@ -1,0 +1,16 @@
+{
+  "name": "codeweb",
+  "version": "0.1.0",
+  "description": "Drive chatgpt.com with Playwright and let it run tools in a working directory.",
+  "type": "module",
+  "bin": { "codeweb": "./harness.mjs" },
+  "scripts": {
+    "start": "node harness.mjs",
+    "test": "node --test 'test/*.test.mjs'"
+  },
+  "license": "MIT",
+  "engines": { "node": ">=20" },
+  "dependencies": {
+    "playwright-core": "^1.62.1"
+  }
+}

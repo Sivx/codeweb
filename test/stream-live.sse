@@ -1,0 +1,28 @@
+event: delta_encoding
+data: "v1"
+
+event: delta
+data: {"v":{"message":{"id":"61f9687a-c326-4e8c-b266-2e43a0702b63","author":{"role":"assistant","name":null,"metadata":{}},"create_time":null,"update_time":null,"content":{"content_type":"reasoning_recap","content":"Worked for a couple of seconds"},"status":"finished_successfully","end_turn":false,"weight":1.0,"recipient":"all","channel":null},"conversation_id":"6b1195b4-75dc-83ea-a0bd-5dc6c8fa731f","error":null,"error_code":null},"c":12}
+
+event: delta
+data: {"v":{"message":{"id":"393111b3-1ba6-42b5-beb9-0d66a7a5efa6","author":{"role":"assistant","name":null,"metadata":{}},"create_time":1796314549.349652,"update_time":null,"content":{"content_type":"text","parts":[""]},"status":"in_progress","end_turn":false,"weight":1.0,"recipient":"all","channel":"final"},"conversation_id":"6b1195b4-75dc-83ea-a0bd-5dc6c8fa731f","error":null,"error_code":null},"c":13}
+
+event: delta
+data: {"o":"patch","v":[{"p":"/message/content/parts/0","o":"append","v":"Here is the requested"},{"p":"/message/end_turn","o":"replace","v":null}]}
+
+event: delta
+data: {"v":[{"p":"/message/content/parts/0","o":"append","v":" format.\n\n```sh\necho hi\n"}]}
+
+event: delta
+data: {"v":[{"p":"/message/content/parts/0","o":"append","v":"ls\n```\n\n````patch\n```\n````\n\n- Item"}]}
+
+event: delta
+data: {"v":[{"p":"/message/content/parts/0","o":"append","v":" 1\n- Item 2\n\nDONE"}]}
+
+event: delta
+data: {"v":[{"p":"/message/status","o":"replace","v":"finished_successfully"},{"p":"/message/end_turn","o":"replace","v":true}]}
+
+data: {"type":"message_stream_complete","conversation_id":"6b1195b4-75dc-83ea-a0bd-5dc6c8fa731f"}
+
+data: [DONE]
+
