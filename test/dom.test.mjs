@@ -243,3 +243,22 @@ test("page CSS that collapses whitespace can't eat a patch's context indent", as
     await p.close();
   }
 });
+
+test('a layout that marks replies only with data-response-body still reads', async (t) => {
+  if (noBrowser(t)) return;
+  const p = await browser.newPage();
+  try {
+    await p.goto(pathToFileURL(join(dirname(fileURLToPath(import.meta.url)), 'fixture-2026.html')).href);
+    await p.evaluate(() => {
+      const r = document.querySelector('[data-chatgpt-assistant-response]');
+      r.querySelector(':scope > div').setAttribute('data-response-body', 'x'); // as live, beside the h4
+      r.removeAttribute('data-chatgpt-assistant-response');
+    });
+    const md = await readReply(p);
+    assert.deepEqual(parseActions(md).map((a) => a.kind), ['sh', 'patch']);
+    assert.match(md, /^Intro line\./);
+    assert.ok(isDone(md));
+  } finally {
+    await p.close();
+  }
+});

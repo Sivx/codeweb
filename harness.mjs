@@ -40,8 +40,10 @@ const COMPOSER_HINTS = [
 const S = {
   send: '[data-testid="send-button"], button[aria-label*="Send"]',
   stop: '[data-testid="stop-button"], button[aria-label*="Stop"]',
-  // Late 2026 dropped data-message-author-role for data-chatgpt-assistant-response.
-  assistant: '[data-message-author-role="assistant"], [data-chatgpt-assistant-response]',
+  // Late 2026 dropped data-message-author-role; some accounts get
+  // data-chatgpt-assistant-response, some only data-response-body. The last
+  // match is used, which is the innermost of these on the newest reply.
+  assistant: '[data-message-author-role="assistant"], [data-chatgpt-assistant-response], [data-response-body]',
   login: '[data-testid="login-button"], [data-testid="mobile-login-button"], button:has-text("Log in")',
 };
 
