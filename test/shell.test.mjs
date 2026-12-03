@@ -57,3 +57,24 @@ test('ordinary work is not flagged', () => {
     assert.equal(screen(s).verdict, 'ok', s);
   }
 });
+
+test('a command that stops to ask a question gets EOF instead of hanging', async () => {
+  const t = Date.now();
+  const r = await sh.run('read -p "Ok to proceed? (y) " ans; echo "got [$ans]"', 5000);
+  assert.equal(r.timedOut, false);
+  assert.match(r.output, /got \[\]/);
+  assert.ok(Date.now() - t < 3000);
+});
+
+test('heredocs still work', async () => {
+  const r = await sh.run("cat <<'X'\nhello\nX");
+  assert.equal(r.output, 'hello');
+});
+
+test('a timeout also kills what the command started', async () => {
+  const pidFile = join(dir, 'child.pid');
+  await sh.run(`sleep 300 & echo $! > ${pidFile}; wait`, 1200);
+  const pid = Number((await sh.run(`cat ${pidFile}`)).output);
+  await new Promise((r) => setTimeout(r, 200));
+  assert.throws(() => process.kill(pid, 0), /ESRCH/);
+});

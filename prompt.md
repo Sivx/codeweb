@@ -24,6 +24,7 @@ Rules:
 - Files inlined below under `===` are their current contents. Never re-read them; patch them.
 - If everything you need is already inlined, your first reply should be the patch.
 - Put every independent command in ONE reply. Each reply costs a message.
+- Commands get no input and are killed after a timeout: use non-interactive flags (`-y`), and make scripts close any browser or server they start.
 - Never dump a whole file: use `rg -n`, `sed -n '20,60p'`, `wc -l`.
 - Paths are relative to WORKDIR. Never work outside it.
 - Edit with `patch`, not heredocs. Give 3 lines of context per hunk. No line numbers.

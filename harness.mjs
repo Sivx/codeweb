@@ -669,7 +669,17 @@ async function runActions(actions, { shell, dir, opts, state }) {
     }
 
     const t0 = Date.now();
-    const r = await shell.run(a.body, opts.timeout * 1000);
+    // A long install or a browser script prints nothing for a while; show it's alive.
+    const tick = setInterval(() => {
+      const last = shell.buf.trim().split('\n').pop()?.slice(0, 70) ?? '';
+      const line = dim(`  … running ${Math.round((Date.now() - t0) / 1000)}s of ${opts.timeout}s${last ? ` — ${last}` : ''}`);
+      if (process.stdout.isTTY) process.stdout.write(`\r\x1b[2K${line}`);
+      else if ((Date.now() - t0) % 30_000 < 5000) console.log(line);
+    }, 5000);
+    const r = await shell.run(a.body, opts.timeout * 1000).finally(() => {
+      clearInterval(tick);
+      if (process.stdout.isTTY) process.stdout.write('\r\x1b[2K');
+    });
     const { text, truncated } = squeeze(r.output);
     let note = r.note;
     if (truncated) {
