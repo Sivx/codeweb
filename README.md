@@ -54,6 +54,14 @@ bash, and ` ```patch ` blocks in OpenAI's V4A format. All the results go back
 in a single message, with long output trimmed and saved under
 `<project>/.codeweb/out/`.
 
+For anything on the web, the model uses `browse` (`bin/browse`, on the shell's
+PATH): it opens a second Chrome window, with its own profile, and drives it by
+command: `browse go <url>`, `look` (headings and numbered controls), `click 3`,
+`type 2 hello`, `press Enter`, `text`, `shot`, `back`, `tabs`, `js`. The
+window stays open between turns and you can use it too: solve a bot check, log
+in, or go somewhere yourself, and the model sees it on its next `look`. It
+closes when codeweb exits.
+
 `AGENTS.md` in your project folder is the model's memory. It goes first in
 every new chat (in full, whatever its size), and the model is told to patch it
 when it learns something worth keeping: how to build and test, conventions,

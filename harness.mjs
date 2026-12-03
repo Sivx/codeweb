@@ -7,7 +7,7 @@
 
 import { chromium } from 'playwright-core';
 import { readFileSync, appendFileSync, mkdirSync, writeFileSync, statSync } from 'node:fs';
-import { resolve, join, dirname } from 'node:path';
+import { resolve, join, dirname, delimiter } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { homedir } from 'node:os';
 import { createInterface } from 'node:readline/promises';
@@ -16,6 +16,7 @@ import { parseActions, isDone, scan, squeeze, formatResults } from './lib/blocks
 import { Shell, screen } from './lib/shell.mjs';
 import { buildSeed } from './lib/seed.mjs';
 import { applyPatch, formatPatchResults } from './lib/patch.mjs';
+import { closeBrowser } from './lib/drive.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 
@@ -915,7 +916,11 @@ async function main() {
     dir,
     opts,
     log,
-    shell: new Shell(dir, { timeoutMs: opts.timeout * 1000 }).start(),
+    shell: new Shell(dir, {
+      timeoutMs: opts.timeout * 1000,
+      // `browse` (bin/browse) drives a shared Chrome window; see lib/drive.mjs.
+      env: { PATH: `${join(HERE, 'bin')}${delimiter}${process.env.PATH}`, CODEWEB_CHANNEL: opts.channel },
+    }).start(),
     state: { allowAll: false, quit: false, outSeq: 0 },
     systemPrompt: readFileSync(join(HERE, 'prompt.md'), 'utf8').trim(),
     seed: buildSeed(dir, { bytes: opts.seed }),
@@ -986,6 +991,7 @@ ${dim('Type a task. /help for commands.')}`);
     }
   } finally {
     ctx.shell.close();
+    closeBrowser();
     console.log(dim(`\ntranscript: ${logFile}`));
     await ctx.context?.close().catch(() => {});
     rl.close();

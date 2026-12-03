@@ -1,0 +1,11 @@
+#!/usr/bin/env node
+// `browse` — see lib/drive.mjs. On the PATH inside codeweb's shell.
+import { browse } from '../lib/drive.mjs';
+
+browse(process.argv.slice(2)).then(
+  (out) => console.log(out),
+  (e) => {
+    console.error(`browse: ${e.message.split('\n')[0]}`);
+    process.exit(1);
+  },
+);
