@@ -147,17 +147,73 @@ const rl = createInterface({ input: process.stdin, output: process.stdout, termi
 const queued = [];
 let waiting = null;
 let stdinClosed = false;
+
+// While a task runs, the terminal stays open for typing. A line typed then is
+// not an answer to anything: it waits in `interjections` and rides along with
+// the next message to the model. Esc stops the task (`busy` is its
+// AbortController), and whatever is waiting goes out straight away.
+let busy = null;
+const interjections = [];
+const BUSY_PROMPT = dim('» ');
+const takeInterjections = () => interjections.splice(0).join('\n');
+
+const interject = (line) => {
+  const t = line.trim();
+  if (!t) return;
+  if (t.startsWith('/')) return console.log(dim('  commands wait until the task stops — Esc stops it'));
+  interjections.push(t);
+  console.log(dim(`  ↳ queued${interjections.length > 1 ? ` (${interjections.length})` : ''}: goes with the next message — Esc to stop and send it now`));
+};
+
 const deliver = (line) => {
-  if (!waiting) return queued.push(line);
-  const resolve = waiting;
-  waiting = null;
-  resolve(line);
+  if (waiting) {
+    const resolve = waiting;
+    waiting = null;
+    return resolve(line);
+  }
+  if (tty && busy && line !== null) return interject(line);
+  queued.push(line);
 };
 rl.on('line', deliver);
 rl.on('close', () => {
   stdinClosed = true;
   if (waiting) deliver(null);
 });
+
+if (tty) {
+  process.stdin.on('keypress', (_, key) => {
+    if (key?.name !== 'escape' || !busy || busy.signal.aborted) return;
+    busy.abort();
+    // A question on screen (run? y/n) is answered by the stop itself.
+    if (waiting) {
+      process.stdout.write('\n');
+      deliver(null);
+    }
+  });
+  // Output while a task runs would land in the middle of whatever is being
+  // typed. Clear the input line, print, then redraw it underneath.
+  for (const k of ['log', 'error']) {
+    const orig = console[k].bind(console);
+    console[k] = (...args) => {
+      if (!busy || waiting) return orig(...args);
+      process.stdout.write('\r\x1b[2K');
+      orig(...args);
+      rl.setPrompt(BUSY_PROMPT);
+      rl.prompt(true);
+    };
+  }
+}
+
+/** Thrown when the user presses Esc; carries any results gathered before it. */
+class Interrupted extends Error {
+  constructor(results = []) {
+    super('interrupted');
+    this.results = results;
+  }
+}
+const checkStop = (signal) => {
+  if (signal?.aborted) throw new Interrupted();
+};
 
 /** Ask, or resolve null when there's nobody there — Ctrl-D, EOF, exhausted pipe. */
 const ask = (q) => {
@@ -401,6 +457,19 @@ async function send(page, text) {
   await page.waitForTimeout(300);
 }
 
+/** Press ChatGPT's own Stop, and wait until the composer will take a message again. */
+async function stopGenerating(page) {
+  const stop = page.locator(S.stop).first();
+  if (await stop.isVisible().catch(() => false)) await stop.click({ timeout: 3_000 }).catch(() => {});
+  await page
+    .waitForFunction(
+      (sel) => ![...document.querySelectorAll(sel)].some((e) => e.getBoundingClientRect().width > 0),
+      S.stop,
+      { timeout: 10_000, polling: 250 },
+    )
+    .catch(() => {});
+}
+
 /** The visible text of the newest assistant turn, '' if there isn't one yet. */
 async function lastAssistantText(page) {
   const turns = page.locator(S.assistant);
@@ -469,13 +538,14 @@ async function markReplies(page) {
     .catch(() => {});
 }
 
-export async function waitForReply(page, { prevText = '', timeout = 15 * 60_000, settle = 1500, blind = 30_000, reloaded = false, onPoll } = {}) {
+export async function waitForReply(page, { prevText = '', timeout = 15 * 60_000, settle = 1500, blind = 30_000, reloaded = false, onPoll, signal } = {}) {
   const deadline = Date.now() + timeout;
   let last = null;
   let stableSince = 0;
 
   for (;;) {
     if (Date.now() > deadline) throw new Error('timed out waiting for a reply');
+    checkStop(signal);
     onPoll?.();
     const st = await page.evaluate(replyState, S.assistant).catch(() => null);
     if (st) {
@@ -631,9 +701,13 @@ const NUDGE =
 
 // ── execution ──────────────────────────────────────────────────────────────
 
-async function runActions(actions, { shell, dir, opts, state }) {
+async function runActions(actions, { shell, dir, opts, state, signal }) {
   const results = [];
+  const stopped = () => {
+    if (signal?.aborted) throw new Interrupted(results);
+  };
   for (const a of actions) {
+    stopped();
     const label = a.kind === 'sh' ? 'sh' : 'patch';
     const preview = a.body.trim();
     console.log(`\n${blue('▶ ' + label)}\n${preview.split('\n').map((l) => '  ' + l).join('\n')}`);
@@ -650,6 +724,7 @@ async function runActions(actions, { shell, dir, opts, state }) {
 
     if (!opts.yolo && !state.allowAll) {
       const raw = await ask(dim('  run? [y]es / [n]o / [a]ll / [q]uit: '));
+      stopped();
       // Nobody to confirm with means nobody approved it.
       if (raw === null) { state.quit = true; return results; }
       const a2 = raw.trim().toLowerCase();
@@ -657,6 +732,7 @@ async function runActions(actions, { shell, dir, opts, state }) {
       if (a2 === 'a') state.allowAll = true;
       else if (a2 && a2 !== 'y') {
         const why = await ask(dim('  tell the model why (optional): '));
+        stopped();
         results.push({ label, code: 1, output: why?.trim() || 'skipped by the user' });
         continue;
       }
@@ -674,12 +750,16 @@ async function runActions(actions, { shell, dir, opts, state }) {
     const tick = setInterval(() => {
       const last = shell.buf.trim().split('\n').pop()?.slice(0, 70) ?? '';
       const line = dim(`  … running ${Math.round((Date.now() - t0) / 1000)}s of ${opts.timeout}s${last ? ` — ${last}` : ''}`);
-      if (process.stdout.isTTY) process.stdout.write(`\r\x1b[2K${line}`);
+      // Not over something half-typed; the next line printed redraws it.
+      if (process.stdout.isTTY) !rl.line && process.stdout.write(`\r\x1b[2K${line}`);
       else if ((Date.now() - t0) % 30_000 < 5000) console.log(line);
     }, 5000);
+    const onStop = () => shell.interrupt?.();
+    signal?.addEventListener('abort', onStop);
     const r = await shell.run(a.body, opts.timeout * 1000).finally(() => {
+      signal?.removeEventListener('abort', onStop);
       clearInterval(tick);
-      if (process.stdout.isTTY) process.stdout.write('\r\x1b[2K');
+      if (process.stdout.isTTY && !rl.line) process.stdout.write('\r\x1b[2K');
     });
     const { text, truncated } = squeeze(r.output);
     let note = r.note;
@@ -691,6 +771,7 @@ async function runActions(actions, { shell, dir, opts, state }) {
     }
     console.log(dim(`  ${text.split('\n').length} lines, exit ${r.code}, ${Date.now() - t0}ms`));
     results.push({ label, code: r.code, output: text, note });
+    stopped();
   }
   return results;
 }
@@ -794,10 +875,14 @@ async function exchange(ctx, message, task) {
       }
       // A new chat gets its /c/ address just after the message lands; keep
       // noting it, so a window closed mid-reply can come back to this chat.
-      await waitForReply(page, { prevText, reloaded, onPoll: () => trackChat(ctx) });
+      await waitForReply(page, { prevText, reloaded, signal: ctx.signal, onPoll: () => trackChat(ctx) });
       trackChat(ctx);
       return await readReply(page);
     } catch (e) {
+      if (e instanceof Interrupted) {
+        if (!pageGone(ctx)) await stopGenerating(ctx.page);
+        throw e;
+      }
       if (!pageGone(ctx) || attempt >= 3) throw e;
       // A send interrupted before the chat got an address never reached it.
       if (sent && !ctx.chatUrl) sent = false;
@@ -809,58 +894,105 @@ async function exchange(ctx, message, task) {
 
 /** Run one task to DONE (or to a stop the user asked for). */
 async function runTask(task, ctx) {
-  const { dir, opts, state, log } = ctx;
+  const begin = () => {
+    busy = new AbortController();
+    ctx.signal = busy.signal;
+  };
+  begin();
+  try {
+    await taskLoop(task, ctx, begin);
+  } finally {
+    busy = null;
+    ctx.signal = null;
+    if (tty) rl.setPrompt('');
+  }
+}
 
+/** What the user typed while the model worked, as a paragraph to append. */
+const withInterjections = (message) => {
+  const said = takeInterjections();
+  return said ? `${message}\n\nThe user, while you were working:\n${said}` : message;
+};
+
+async function taskLoop(task, ctx, begin) {
+  const { opts, state, log } = ctx;
+
+  // Something left over from a task stopped with Esc: what had run, and that
+  // the model was cut off. It goes in front of whatever comes next.
+  const carry = ctx.carry ? `${ctx.carry}\n\n` : '';
+  ctx.carry = '';
   let message;
   if (ctx.bootstrap) {
     message = firstMessage(ctx, task);
     ctx.bootstrap = false;
   } else if (ctx.reseed) {
-    message = `Files changed on disk. Current contents:\n\n${ctx.seed.text}\n\nTASK: ${task}`;
+    message = `${carry}Files changed on disk. Current contents:\n\n${ctx.seed.text}\n\nTASK: ${task}`;
     ctx.reseed = false;
   } else {
-    message = `TASK: ${task}`;
+    message = `${carry}TASK: ${task}`;
   }
 
   for (let turn = 1; turn <= opts.maxTurns; turn++) {
-    process.stdout.write(dim(`\n· turn ${turn}/${opts.maxTurns} — waiting…\n`));
-    const reply = await exchange(ctx, message, task);
-    log('assistant', reply);
+    try {
+      console.log(dim(`\n· turn ${turn}/${opts.maxTurns} — waiting…`));
+      const reply = await exchange(ctx, message, task);
+      log('assistant', reply);
 
-    const { prose } = scan(reply);
-    if (prose) console.log(`\n${green('◆')} ${prose}`);
+      const { prose } = scan(reply);
+      if (prose) console.log(`\n${green('◆')} ${prose}`);
 
-    if (LIMIT_HINTS.some((re) => re.test(reply))) {
-      if ((await ask(yellow('\nHit a usage limit. Sort it in the browser, then press Enter… '))) === null) return;
-      continue;
-    }
-
-    const actions = parseActions(reply);
-    if (!actions.length) {
-      if (isDone(reply)) return console.log(green('✓ done'));
-      if (CONFUSED.some((re) => re.test(reply))) {
-        console.log(dim('  (it tried to run that itself — correcting)'));
-        message = NUDGE;
+      if (LIMIT_HINTS.some((re) => re.test(reply))) {
+        if ((await ask(yellow('\nHit a usage limit. Sort it in the browser, then press Enter… '))) === null) return;
+        checkStop(ctx.signal);
         continue;
       }
-      // It asked a question. Answering keeps the same task going.
-      const answer = (await ask(bold('\nyou> ')))?.trim();
-      if (!answer) return;
-      message = answer;
-      continue;
-    }
-    if (actions.some((a) => !a.closed)) {
-      message = 'Your last block was cut off mid-stream. Resend it complete.';
-      continue;
-    }
 
-    const results = await runActions(actions, ctx);
-    if (state.quit) {
-      state.quit = false;
-      return console.log(yellow('stopped'));
+      const actions = parseActions(reply);
+      if (!actions.length) {
+        // Typed while it worked: that is the next message, whatever it said.
+        if (interjections.length) {
+          message = takeInterjections();
+          continue;
+        }
+        if (isDone(reply)) return console.log(green('✓ done'));
+        if (CONFUSED.some((re) => re.test(reply))) {
+          console.log(dim('  (it tried to run that itself — correcting)'));
+          message = NUDGE;
+          continue;
+        }
+        // It asked a question. Answering keeps the same task going.
+        const answer = (await ask(bold('\nyou> ')))?.trim();
+        if (!answer || ctx.signal.aborted) return;
+        message = answer;
+        continue;
+      }
+      if (actions.some((a) => !a.closed)) {
+        message = withInterjections('Your last block was cut off mid-stream. Resend it complete.');
+        continue;
+      }
+
+      const results = await runActions(actions, ctx);
+      if (state.quit) {
+        state.quit = false;
+        return console.log(yellow('stopped'));
+      }
+      message = formatResults(results);
+      if (isDone(reply) && !interjections.length) return console.log(green('✓ done (ran its final blocks first)'));
+      message = withInterjections(message);
+    } catch (e) {
+      if (!(e instanceof Interrupted)) throw e;
+      console.log(yellow('⏹ stopped'));
+      const ran = e.results.length ? `${formatResults(e.results)}\n\n` : '';
+      const said = takeInterjections();
+      if (!said) {
+        ctx.carry = `${ran}(I stopped you there.)`;
+        return;
+      }
+      // Stopped to say something: say it now, and carry on with the task.
+      console.log(dim(`  sending: ${said.split('\n')[0].slice(0, 70)}`));
+      message = `${ran}I stopped you there. ${said}`;
+      begin();
     }
-    message = formatResults(results);
-    if (isDone(reply)) return console.log(green('✓ done (ran its final blocks first)'));
   }
   console.log(yellow(`stopped at the ${opts.maxTurns}-turn limit — say "continue" to carry on`));
 }
@@ -926,6 +1058,8 @@ async function main() {
     seed: buildSeed(dir, { bytes: opts.seed }),
     bootstrap: !resumed,
     reseed: false,
+    carry: '',
+    signal: null,
   };
 
   await attach(ctx, await openChat(opts));
@@ -944,7 +1078,9 @@ ${bold('codeweb')}
     opts.yolo ? `\n  ${dim('mode  ')} ${yellow('yolo — no confirmations')}` : ''
   }
 
-${dim('Type a task. /help for commands.')}`);
+${dim('Type a task. /help for commands.')}${
+    tty ? `\n${dim('While it works, type to queue a message for its next turn; Esc stops it.')}` : ''
+  }`);
 
   try {
     // A task on the command line runs first; piped stdin means run it and leave.
@@ -954,7 +1090,10 @@ ${dim('Type a task. /help for commands.')}`);
     }
 
     for (;;) {
-      const line = await ask(`\n${bold('>')} `);
+      // Typed during the last task but never sent: it's the next task.
+      const left = takeInterjections();
+      if (left) console.log(`\n${bold('>')} ${left}`);
+      const line = left || (await ask(`\n${bold('>')} `));
       if (line === null) break; // Ctrl-D
       const task = line.trim();
       if (!task) continue;
@@ -981,6 +1120,7 @@ ${dim('Type a task. /help for commands.')}`);
           ctx.lostThread = false;
           ctx.seed = buildSeed(dir, { bytes: opts.seed });
           ctx.bootstrap = true;
+          ctx.carry = '';
           ctx.state.allowAll = false;
           console.log(green('fresh thread'));
         } else console.log(red(`unknown command /${cmd}${rest.length ? ' …' : ''}`) + `\n${COMMANDS}`);

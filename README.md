@@ -24,6 +24,13 @@ prompt. Each one runs until the model says `DONE`, and you stay in the same chat
 for follow-ups. If you close the Chrome window, codeweb reopens it on the same
 chat and carries on. Temporary chats can't be reopened, so it starts a new one.
 
+While a task runs you can keep typing. Each line you enter is queued and sent
+with the model's next turn, after the current reply or command finishes.
+Press **Esc** to stop: it presses ChatGPT's Stop or kills the running command,
+and anything you queued goes out right away so the task carries on in the new
+direction. With nothing queued, Esc returns you to the `>` prompt, and your
+next message tells the model it was stopped.
+
 | In a session | |
 | --- | --- |
 | `/new` | start a fresh chat |

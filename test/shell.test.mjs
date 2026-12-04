@@ -78,3 +78,20 @@ test('a timeout also kills what the command started', async () => {
   await new Promise((r) => setTimeout(r, 200));
   assert.throws(() => process.kill(pid, 0), /ESRCH/);
 });
+
+test('interrupt stops a running command and keeps the cwd', async () => {
+  mkdirSync(join(dir, 'esc'), { recursive: true });
+  await sh.run(`cd ${join(dir, 'esc')}`);
+  const t0 = Date.now();
+  const run = sh.run('echo started; sleep 300', 60_000);
+  await new Promise((r) => setTimeout(r, 300));
+  sh.interrupt();
+  const r = await run;
+  assert.ok(Date.now() - t0 < 5_000);
+  assert.equal(r.code, 130);
+  assert.ok(r.interrupted);
+  assert.match(r.output, /started/);
+  assert.equal(sh.interrupt, null);
+  assert.equal((await sh.run('pwd')).output, join(dir, 'esc'));
+  await sh.run(`cd ${dir}`);
+});
