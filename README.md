@@ -56,8 +56,10 @@ in a single message, with long output trimmed and saved under
 
 For anything on the web, the model uses `browse` (`bin/browse`, on the shell's
 PATH): it opens a second Chrome window, with its own profile, and drives it by
-command: `browse go <url>`, `look` (headings and numbered controls), `click 3`,
-`type 2 hello`, `press Enter`, `text`, `shot`, `back`, `tabs`, `js`. The
+command: `browse go <url>`, `look` (headings and numbered controls), `query
+'css'`, `click 3` (or a selector), `type 2 hello`, `press Enter`, `text`,
+`shot`, `back`, `tabs`, `js`. `browse pick` lets you click an element in the
+window; the model gets its selector and HTML, and it becomes `$0`. The
 window stays open between turns and you can use it too: solve a bot check, log
 in, or go somewhere yourself, and the model sees it on its next `look`. It
 closes when codeweb exits.

@@ -49,3 +49,30 @@ test('the window survives between calls; click, text and back', async () => {
 test('a stale number says to look again', async () => {
   await assert.rejects(browse(['click', '99']), /run `browse look` again/);
 });
+
+test('query numbers selector matches; click and type take CSS selectors', async () => {
+  await browse(['go', first]);
+  const q = await browse(['query', 'a']);
+  assert.match(q, /^1 match\n\[1\] <a> Big news → file:/);
+  assert.match(await browse(['query', '#q', 'placeholder']), /\[1\] <input> {2}→ Search|\[1\] <input> → Search/);
+  await browse(['type', '#q', 'dogs']);
+  await browse(['click', 'button:has-text("Go")']);
+  assert.equal(await browse(['js', 'return await page.title()']), 'hi dogs');
+  await browse(['query', 'a']);
+  assert.match(await browse(['click', '1']), /title: story\.html/);
+  assert.match(await browse(['query', '.nope']), /no matches/);
+});
+
+test('pick: the clicked element comes back with a selector and becomes $0', async () => {
+  await browse(['go', first]);
+  // Stand in for the user: click the Search box while pick is waiting.
+  const picking = browse(['pick', '20']);
+  await new Promise((r) => setTimeout(r, 1500));
+  await browse(['js', 'const b = await page.locator("#q").boundingBox(); await page.mouse.move(b.x + 5, b.y + 5); await page.mouse.click(b.x + 5, b.y + 5);']);
+  const out = await picking;
+  assert.match(out, /picked <input>/);
+  assert.match(out, /selector: #q/);
+  assert.match(out, /placeholder="Search"/);
+  await browse(['type', '$0', 'birds']);
+  assert.equal(await browse(['js', 'return await $0.inputValue()']), 'birds');
+});
